@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>moe-dispatch-kernels — routing visualizer</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font-family: ui-monospace, 'Cascadia Code', 'JetBrains Mono', monospace;
+         background: #0d1117; color: #c9d1d9; margin: 0; padding: 24px; max-width: 1200px; }
+  h1 { color: #58a6ff; margin: 0 0 4px; }
+  h2 { color: #3fb950; border-bottom: 1px solid #30363d; padding-bottom: 6px; margin-top: 28px; }
+  .muted { color: #8b949e; font-size: 0.9em; }
+  .panel { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 18px; margin-top: 14px; }
+  .grid { display: grid; grid-template-columns: 200px 1fr; gap: 12px 20px; align-items: center; }
+  input[type=range] { width: 100%; accent-color: #58a6ff; }
+  input[type=number] { width: 90px; background: #0d1117; color: #c9d1d9; border: 1px solid #30363d; padding: 5px 8px; border-radius: 4px; font-family: inherit; }
+  .readout { color: #d29922; font-weight: 600; }
+  canvas { background: #0d1117; border-radius: 6px; display: block; max-width: 100%; }
+  .stats { display: flex; gap: 28px; flex-wrap: wrap; margin-top: 14px; }
+  .stat-val { font-size: 1.6em; color: #d29922; }
+  .stat-lbl { color: #8b949e; font-size: 0.8em; text-transform: uppercase; }
+  .expert-bar { display: flex; align-items: center; gap: 8px; margin: 4px 0; }
+  .expert-bar .label { width: 90px; color: #8b949e; font-size: 0.85em; }
+  .expert-bar .track { flex: 1; height: 18px; background: #21262d; border-radius: 4px; overflow: hidden; }
+  .expert-bar .fill { height: 100%; background: linear-gradient(90deg, #1f6feb, #58a6ff); transition: width 0.2s; }
+  .expert-bar .val { width: 60px; text-align: right; color: #d29922; font-size: 0.85em; }
+  details { margin-top: 14px; background: #161b22; border: 1px solid #30363d; border-radius: 6px; padding: 12px 16px; }
+  summary { cursor: pointer; color: #58a6ff; }
+  pre { background: #0d1117; padding: 10px; border-radius: 4px; overflow: auto; color: #c9d1d9; font-size: 0.85em; }
+</style>
+</head>
+<body>
+
+<h1>moe-dispatch-kernels — interactive routing visualizer</h1>
+<p class="muted">Simulate top-K MoE routing on a token batch. Adjust router temperature + top-K + balance bias to see how dispatch / combine behave.</p>
+
+<div class="panel">
+<h2 style="margin-top:0">Configuration</h2>
+<div class="grid">
+  <label>Tokens (T)</label>
+  <div><input id="T" type="range" min="32" max="1024" step="32" value="256"><span class="readout" id="T-v">256</span></div>
+  <label>Experts (E)</label>
+  <div><input id="E" type="range" min="2" max="16" step="1" value="4"><span class="readout" id="E-v">4</span></div>
+  <label>Top-K</label>
+  <div><input id="K" type="range" min="1" max="4" step="1" value="2"><span class="readout" id="K-v">2</span></div>
+  <label>Router temperature</label>
+  <div><input id="T_router" type="range" min="0.1" max="3.0" step="0.1" value="1.0"><span class="readout" id="T_router-v">1.0</span></div>
+  <label>Balance bias (alpha)</label>
+  <div><input id="alpha" type="range" min="0.0" max="0.5" step="0.01" value="0.0"><span class="readout" id="alpha-v">0.00</span></div>
+  <div style="grid-column: 1/-1;"><button onclick="reroute()" style="background:#238636;color:#fff;border:0;padding:8px 16px;border-radius:4px;cursor:pointer;font-family:inherit;">Re-sample tokens</button></div>
+</div>
+</div>
+
+<div class="panel">
+<h2 style="margin-top:0">Routing outcome</h2>
+<div class="stats">
+  <div><div class="stat-val" id="routed">512</div><div class="stat-lbl">routed pairs</div></div>
+  <div><div class="stat-val" id="entropy">0.00</div><div class="stat-lbl">router entropy (nats)</div></div>
+  <div><div class="stat-val" id="aux">0.000</div><div class="stat-lbl">aux loss (alpha=0.01)</div></div>
+  <div><div class="stat-val" id="zloss">0.000</div><div class="stat-lbl">z-loss (beta=0.001)</div></div>
+</div>
+
+<h3 style="color:#3fb950;margin-top:18px">Per-expert token fraction (vs ideal 1/E)</h3>
+<div id="bars"></div>
+</div>
+
+<div class="panel">
+<h2 style="margin-top:0">Token flow into experts</h2>
+<canvas id="canvas" width="1100" height="320"></canvas>
+<p class="muted">Each dot is one (token, k_position) pair. Color = expert index. Y-axis = token id. X-axis = expert assignment with horizontal jitter for visibility.</p>
+</div>
+
+<details>
+<summary>What the auxiliary loss is doing</summary>
+<p>The Switch / GShard load-balancing loss is <code>alpha · E · sum_e(P_e · f_e)</code>. P_e is the mean softmax probability for expert e; f_e is the actual top-1 fraction. At ideal balance, both equal 1/E and the loss reduces to <code>alpha</code>. The "balance bias" slider above adds an explicit pre-softmax bias to less-utilized experts to simulate a healthy training run — set it to ~0.1 to see the routing flatten.</p>
+</details>
+
+<details>
+<summary>About the visualization</summary>
+<p>This is a client-side simulation — there's no backing call to a real router. Token "features" are sampled from a Gaussian, projected through a random router weight matrix, then softmaxed and top-K-selected just like the real router.py. The dispatch + combine kernels operate on these assignments in the real code path; what you see here is the routing decision they receive.</p>
+</details>
+
+<script>
+function shuffled(arr){ const a=arr.slice(); for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1)); [a[i],a[j]]=[a[j],a[i]];} return a; }
+function softmax(arr){ const m=Math.max(...arr); const e=arr.map(x=>Math.exp((x-m))); const s=e.reduce((a,b)=>a+b,0); return e.map(x=>x/s); }
+
+let tokens = null;          // [T, H=8] features
+let routerW = null;         // [H=8, E]
+
+function sample() {
+  const T = +document.getElementById('T').value;
+  const E = +document.getElementById('E').value;
+  const H = 8;
+  tokens = [];
+  for (let i=0;i<T;i++){
+    const row = [];
+    for (let h=0;h<H;h++) row.push((Math.random()*2-1));
+    tokens.push(row);
+  }
+  routerW = [];
+  for (let h=0;h<H;h++){
+    const row = [];
+    for (let e=0;e<E;e++) row.push((Math.random()*2-1)*0.5);
+    routerW.push(row);
+  }
+}
+
+function compute() {
+  const T = +document.getElementById('T').value;
+  const E = +document.getElementById('E').value;
+  const K = Math.min(+document.getElementById('K').value, E);
+  const tau = +document.getElementById('T_router').value;
+  const alphaBias = +document.getElementById('alpha').value;
+  if (!tokens) sample();
+
+  // Bias: shift logits up for "less used" experts deterministically based on index
+  // (simulates the effect of an aux-loss-driven router).
+  const expertBias = [];
+  for (let e=0; e<E; e++) expertBias.push(alphaBias * (E-1-e) / E);
+
+  // Counts and logits
+  const counts = new Array(E).fill(0);
+  const Psum   = new Array(E).fill(0);
+  let zsum = 0;
+  const pairs = []; // {tokenIdx, k, expert}
+  for (let t=0;t<T;t++){
+    const row = tokens[t];
+    const logits = new Array(E).fill(0);
+    for (let e=0; e<E; e++){
+      let s=0; for (let h=0; h<row.length; h++) s += row[h]*routerW[h][e];
+      logits[e] = (s/tau) + expertBias[e];
+    }
+    // logsumexp for z-loss
+    const m = Math.max(...logits);
+    let exp_sum = 0;
+    for (const x of logits) exp_sum += Math.exp(x - m);
+    const lse = m + Math.log(exp_sum);
+    zsum += lse*lse;
+    const gates = softmax(logits);
+    for (let e=0;e<E;e++) Psum[e] += gates[e];
+    // Top-K via partial sort
+    const ranked = gates.map((g,i)=>({g,i})).sort((a,b)=>b.g-a.g).slice(0,K);
+    const top1 = ranked[0].i;
+    counts[top1] += 1;
+    for (let k=0;k<ranked.length;k++){
+      pairs.push({tokenIdx: t, k: k, expert: ranked[k].i});
+    }
+  }
+  const P = Psum.map(s=>s/T);
+  const f = counts.map(c=>c/T);
+  let aux = 0;
+  for (let e=0; e<E; e++) aux += P[e]*f[e];
+  aux = 0.01 * E * aux;
+  const zloss = 0.001 * zsum / T;
+  const entropy = -P.reduce((acc,p)=>acc + (p>0 ? p*Math.log(p) : 0), 0);
+  return {T,E,K,counts,P,f,aux,zloss,entropy,pairs};
+}
+
+function render() {
+  const r = compute();
+  document.getElementById('T-v').textContent = r.T;
+  document.getElementById('E-v').textContent = r.E;
+  document.getElementById('K-v').textContent = r.K;
+  document.getElementById('T_router-v').textContent = (+document.getElementById('T_router').value).toFixed(1);
+  document.getElementById('alpha-v').textContent = (+document.getElementById('alpha').value).toFixed(2);
+  document.getElementById('routed').textContent  = r.T*r.K;
+  document.getElementById('entropy').textContent = r.entropy.toFixed(2);
+  document.getElementById('aux').textContent     = r.aux.toFixed(3);
+  document.getElementById('zloss').textContent   = r.zloss.toFixed(3);
+
+  // Per-expert bars
+  const bars = document.getElementById('bars');
+  bars.innerHTML = '';
+  const ideal = 1.0 / r.E;
+  for (let e=0;e<r.E;e++){
+    const pct = r.f[e];
+    const div = document.createElement('div');
+    div.className = 'expert-bar';
+    div.innerHTML = `<div class="label">Expert ${e}</div>
+      <div class="track"><div class="fill" style="width:${(pct*100).toFixed(1)}%"></div></div>
+      <div class="val">${(pct*100).toFixed(1)}%</div>`;
+    bars.appendChild(div);
+  }
+
+  // Canvas: token-to-expert dot scatter
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  ctx.fillStyle = '#0d1117';
+  ctx.fillRect(0,0,W,H);
+  const colors = ['#1f6feb','#3fb950','#d29922','#bc8cff','#f85149','#56d4dd','#ffa657','#f1e05a','#a371f7','#79c0ff','#e3b341','#7ee787','#ff7b72','#94a1b3','#ff80fb','#cdd9e5'];
+  const margin = 30;
+  const xStep = (W - 2*margin) / r.E;
+  const yScale = (H - 2*margin) / r.T;
+  for (const p of r.pairs) {
+    const baseX = margin + (p.expert + 0.5) * xStep;
+    const jitter = (Math.random()*2-1) * Math.min(xStep*0.4, 20);
+    const x = baseX + jitter;
+    const y = margin + p.tokenIdx * yScale;
+    ctx.fillStyle = colors[p.expert % colors.length];
+    ctx.globalAlpha = p.k === 0 ? 0.85 : 0.45;
+    ctx.beginPath();
+    ctx.arc(x, y, p.k === 0 ? 2.0 : 1.4, 0, Math.PI*2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1.0;
+  ctx.fillStyle = '#8b949e';
+  ctx.font = '12px ui-monospace';
+  for (let e=0;e<r.E;e++){
+    const x = margin + (e + 0.5) * xStep;
+    ctx.fillText(`E${e}`, x-8, H - 8);
+  }
+}
+
+function reroute() { sample(); render(); }
+document.querySelectorAll('input').forEach(el => el.addEventListener('input', render));
+sample(); render();
+</script>
+</body>
+</html>

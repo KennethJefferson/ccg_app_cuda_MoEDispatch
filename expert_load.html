@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>moe-dispatch-kernels expert load replay</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; padding: 24px; background: #0d1117; color: #c9d1d9; font-family: ui-monospace, "Cascadia Code", monospace; }
+  h1 { margin: 0 0 16px; color: #58a6ff; font-size: 24px; }
+  .panel { max-width: 1120px; border: 1px solid #30363d; border-radius: 8px; padding: 16px; background: #161b22; }
+  input { display: block; margin: 8px 0 16px; }
+  canvas { display: block; width: 100%; max-width: 1088px; height: 420px; background: #0d1117; border-radius: 6px; }
+  .status { color: #8b949e; min-height: 20px; }
+</style>
+</head>
+<body>
+<main class="panel">
+  <h1>Expert Load Replay</h1>
+  <input id="csv" type="file" accept=".csv,text/csv">
+  <canvas id="chart" width="1088" height="420"></canvas>
+  <p class="status" id="status">Select the CSV emitted by worker-bench/bench_load_balance.py.</p>
+</main>
+<script>
+const colors = ["#58a6ff", "#3fb950", "#d29922", "#bc8cff", "#f85149", "#56d4dd", "#ffa657", "#f1e05a"];
+const canvas = document.getElementById("chart");
+const ctx = canvas.getContext("2d");
+const statusEl = document.getElementById("status");
+
+function parseCsv(text) {
+  const rows = text.trim().split(/\r?\n/).map(line => line.split(","));
+  const header = rows.shift();
+  const expertCols = header
+    .map((name, index) => ({ name, index }))
+    .filter(col => /^expert_\d+_(utilization|fraction)$/.test(col.name) || /^expert_\d+$/.test(col.name));
+  return rows.map(row => ({
+    step: Number(row[0]),
+    values: expertCols.map(col => Number(row[col.index] || 0)),
+  })).filter(row => Number.isFinite(row.step) && row.values.every(Number.isFinite));
+}
+
+function draw(rows) {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const pad = 48;
+  const w = canvas.width - pad * 2;
+  const h = canvas.height - pad * 2;
+  ctx.strokeStyle = "#30363d";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(pad, pad, w, h);
+  if (!rows.length) return;
+  const expertCount = rows[0].values.length;
+  const maxY = Math.max(1, ...rows.flatMap(row => row.values));
+  for (let e = 0; e < expertCount; e++) {
+    ctx.strokeStyle = colors[e % colors.length];
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    rows.forEach((row, i) => {
+      const x = pad + (rows.length === 1 ? 0 : i / (rows.length - 1)) * w;
+      const y = pad + h - (row.values[e] / maxY) * h;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+  ctx.fillStyle = "#8b949e";
+  ctx.font = "12px ui-monospace";
+  ctx.fillText(`steps: ${rows[0].step} to ${rows[rows.length - 1].step}`, pad, canvas.height - 16);
+  ctx.fillText(`max utilization: ${maxY.toFixed(2)}`, pad + 240, canvas.height - 16);
+}
+
+document.getElementById("csv").addEventListener("change", async event => {
+  const file = event.target.files[0];
+  if (!file) return;
+  const rows = parseCsv(await file.text());
+  draw(rows);
+  statusEl.textContent = rows.length ? `Loaded ${rows.length} rows.` : "No benchmark rows found.";
+});
+draw([]);
+</script>
+</body>
+</html>

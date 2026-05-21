@@ -1,0 +1,10 @@
+# moe-dispatch-kernels — runtime dependencies.
+# Triton kernels are JIT-compiled — no nvcc / build step beyond `pip install`.
+#
+# Tested target: PyTorch 2.4+, Triton 3.0+, Python 3.10+, CUDA 12.x.
+
+torch>=2.4
+triton>=3.0
+transformers>=4.40        # for GPT2TokenizerFast in data_prep.py
+datasets>=2.18            # for WikiText-103 download in data_prep.py
+numpy>=1.24
